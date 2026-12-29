@@ -39,7 +39,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
 use anyhow::{Context, Result};
 
-use gpu::cards::{GpuDevice, GpuVendor};
+use gpu::cards::{BarReport, BarVerdict, GpuDevice, GpuVendor, bar_report};
 use gpu::driver::{Driver, Opened, api::*, env_is_on};
 
 /// `OpenCL`.
@@ -453,6 +453,74 @@ fn object_in<'a>(bundle: &'a [u8], chip: &str) -> Option<&'a [u8]> {
     None
 }
 
+/// The first of Intel's runtimes that uses an Arc card without Resizable BAR (on
+/// the kernel's `i915` driver; none does on `xe`). The ones before hide it.
+const SMALL_BAR_SINCE: (u32, u32) = (25, 27);
+
+/// The version of `intel-opencl-icd` that is installed, where Debian's or
+/// Ubuntu's package list says.
+fn intel_runtime() -> Option<String> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    installed(&std::fs::read_to_string("/var/lib/dpkg/status").ok()?)
+}
+
+/// The version of `intel-opencl-icd` in a package list of `dpkg`'s.
+fn installed(list: &str) -> Option<String> {
+    let entry = list.split("\n\n").find(|entry| {
+        let mut lines = entry.lines();
+        lines.any(|l| l.trim_end() == "Package: intel-opencl-icd")
+            && entry
+                .lines()
+                .any(|l| l.starts_with("Status:") && l.trim_end().ends_with(" installed"))
+    })?;
+    let version = entry.lines().find_map(|l| l.strip_prefix("Version:"))?;
+    Some(version.trim().into())
+}
+
+/// The two numbers a version of Intel's runtime starts with: year and week.
+fn year_and_week(version: &str) -> Option<(u32, u32)> {
+    let mut parts = version.split('.');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+/// What to do about an Intel card that `OpenCL` does not list: which runtime it
+/// needs, if the one that is installed is too old for it.
+fn intel_advice(runtime: Option<&str>, bar: Option<&BarReport>) -> String {
+    let Some(bar) = bar.filter(|b| b.verdict() == BarVerdict::Small) else {
+        return runtime.map_or_else(
+            || "is intel-opencl-icd installed?".into(),
+            |v| format!("intel-opencl-icd {v} is installed; `clinfo -l` should list the card"),
+        );
+    };
+    let (year, week) = SMALL_BAR_SINCE;
+    let window = format!(
+        "the card is without Resizable BAR ({} MiB of its {} MiB are within reach)",
+        bar.bytes >> 20,
+        bar.vram_mib
+    );
+    let firmware = "or enable Above 4G Decoding and Resizable BAR in the firmware";
+    match runtime {
+        Some(v) if year_and_week(v).is_some_and(|v| v >= SMALL_BAR_SINCE) => format!(
+            "{window}, and intel-opencl-icd {v} takes that on the kernel's i915 driver, not on xe: \
+             if the card is on xe, use i915, {firmware}"
+        ),
+        Some(v) => format!(
+            "{window}, which needs intel-opencl-icd {year}.{week} or later, and {v} is installed: \
+             update it, {firmware}"
+        ),
+        None => format!(
+            "{window}, which needs intel-opencl-icd {year}.{week} or later: check which is installed, {firmware}"
+        ),
+    }
+}
+
+/// [`intel_advice`] for a card of this machine.
+fn advice_for(gpu: &GpuDevice) -> String {
+    intel_advice(intel_runtime().as_deref(), bar_report(gpu).as_ref())
+}
+
 /// `OpenCL`'s numbers for a card, one for each driver that can run it: by its
 /// slot, or for want of one by its place among its vendor's in a driver's list.
 fn ordinals(gpu: &GpuDevice) -> Result<Vec<u32>> {
@@ -485,13 +553,11 @@ fn ordinals(gpu: &GpuDevice) -> Result<Vec<u32>> {
     if !found.is_empty() {
         return Ok(found);
     }
-    let (vendor, driver) = if intel {
-        ("Intel", "intel-opencl-icd")
+    let (vendor, advice) = if intel {
+        ("Intel", advice_for(gpu))
     } else {
-        (
-            "AMD",
-            "rocm-opencl-runtime, or mesa-opencl-icd with RUSTICL_ENABLE=radeonsi,",
-        )
+        let packages = "rocm-opencl-runtime, or mesa-opencl-icd with RUSTICL_ENABLE=radeonsi,";
+        ("AMD", format!("is {packages} installed?"))
     };
     if !refusals.is_empty() {
         anyhow::bail!(
@@ -500,7 +566,7 @@ fn ordinals(gpu: &GpuDevice) -> Result<Vec<u32>> {
         );
     }
     anyhow::bail!(
-        "OpenCL does not run the {vendor} GPU at {pci}: {} card(s) it does (is {driver} installed?)",
+        "OpenCL does not run the {vendor} GPU at {pci}: {} card(s) it does ({advice})",
         cards.iter().filter(|&&c| ours(c)).count()
     )
 }
@@ -516,7 +582,17 @@ fn takes_spirv(ctx: CUcontext) -> bool {
 
 /// The table. The library is kept by this crate.
 fn api() -> Result<Opened> {
-    cl()?;
+    // A card asked for by its number has not been through `ordinals`.
+    if cards(cl()?).is_empty() {
+        let all = gpu::cards::detect_gpus();
+        if let Some(card) = all.iter().find(|c| c.vendor == GpuVendor::Intel) {
+            anyhow::bail!(
+                "OpenCL lists no card, and there is an Intel GPU at {}: {}",
+                card.host_pci_address,
+                advice_for(card)
+            );
+        }
+    }
     let api = Api {
         runtime: "OpenCl",
         call: |what| match what.strip_prefix("cu") {
@@ -1195,6 +1271,68 @@ fn text(cl: &OpenCl, card: Card, what: c_uint) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bar(bytes: u64) -> BarReport {
+        BarReport {
+            index: 2,
+            bytes,
+            vram_mib: 4096,
+            resizable: Some(true),
+            max_bytes: Some(4 << 30),
+            virtualised: false,
+        }
+    }
+
+    #[test]
+    fn a_card_without_resizable_bar_needs_a_newer_runtime() {
+        let small = bar(256 << 20);
+        let old = intel_advice(Some("25.18.33578.15-1146~24.04"), Some(&small));
+        assert!(
+            old.contains("needs intel-opencl-icd 25.27 or later"),
+            "{old}"
+        );
+        assert!(
+            old.contains("25.18.33578.15-1146~24.04 is installed"),
+            "{old}"
+        );
+        assert!(old.contains("256 MiB of its 4096 MiB"), "{old}");
+        // As new as it has to be: something else is in the way.
+        for new in ["25.27.34303.5", "26.01.36711.4-0"] {
+            let new = intel_advice(Some(new), Some(&small));
+            assert!(!new.contains("or later") && new.contains("i915"), "{new}");
+        }
+        let unknown = intel_advice(None, Some(&small));
+        assert!(unknown.contains("25.27 or later"), "{unknown}");
+    }
+
+    #[test]
+    fn with_the_whole_card_in_reach_no_version_is_asked_for() {
+        for reach in [None, Some(&bar(4 << 30))] {
+            let advice = intel_advice(Some("25.18.33578.15"), reach);
+            assert!(!advice.contains("needs"), "{advice}");
+            assert_eq!(intel_advice(None, reach), "is intel-opencl-icd installed?");
+        }
+    }
+
+    #[test]
+    fn the_installed_runtime_is_read_from_the_package_list() {
+        let list = "Package: libigdgmm12\nStatus: install ok installed\nVersion: 22.7.2\n\n\
+                    Package: intel-opencl-icd\nStatus: install ok installed\nArchitecture: amd64\n\
+                    Version: 25.18.33578.15-1146~24.04\nDepends: libigc2\n\nPackage: z\nVersion: 1\n";
+        assert_eq!(
+            installed(list).as_deref(),
+            Some("25.18.33578.15-1146~24.04")
+        );
+        // Removed, with its settings left behind.
+        let gone = list.replace(
+            "intel-opencl-icd\nStatus: install ok installed",
+            "intel-opencl-icd\nStatus: deinstall ok config-files",
+        );
+        assert_eq!(installed(&gone), None);
+        assert_eq!(installed(""), None);
+        assert_eq!(year_and_week("25.18.33578.15-1146~24.04"), Some((25, 18)));
+        assert_eq!(year_and_week("unknown"), None);
+    }
 
     #[test]
     fn every_chip_has_its_familys_object() {
