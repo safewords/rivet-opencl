@@ -19,6 +19,52 @@ proven on an Intel Arc A310. **It has not run on a real AMD card yet**: the
 tests, in rivet-codec, use the stand-in in `src/standin.rs` (the feature
 `stand-in`).
 
+## An Arc card that OpenCL does not find
+
+If QSV works on an Arc card and OpenCL says `CL_DEVICE_NOT_FOUND`, look for a
+small BAR. The BAR is the window through which the CPU reaches the card's
+memory. Without Resizable BAR it is 256 MiB, whatever the card has.
+
+**How to tell.** Any of these:
+
+- `clinfo -l`, or any OpenCL program, prints `WARNING: Small BAR detected` (newer
+  versions: `Resizable BAR not detected`);
+- `rivet devices` says `small` on its `PCI BAR` line;
+- the kernel log has `Can't resize LMEM BAR - platform support is missing`.
+
+**Why.** It is a decision of Intel's OpenCL runtime (`intel-opencl-icd`), and it
+depends on the version and on the kernel's driver:
+
+| Runtime | `i915` | `xe` |
+|---|---|---|
+| 25.18, and 25.22 | refuses the card | refuses the card |
+| 25.27 and later | warns and uses it | refuses the card |
+
+From 25.44 it also avoids copying through the small window. Read from Intel's
+source ([the change](https://github.com/intel/compute-runtime/commit/60dfdda1a),
+[the one for copies](https://github.com/intel/compute-runtime/commit/856c95432),
+[`xe`](https://github.com/intel/compute-runtime/issues/997)). **rivet has not
+been run on a small BAR with a newer runtime yet.**
+
+**What to do.**
+
+- *A newer runtime*, with the card on `i915`. Nothing changes on the host. Intel's
+  package repository for Ubuntu 24.04 ended at 25.18 when this was written
+  (December 2026), so it comes from
+  [Intel's releases](https://github.com/intel/compute-runtime/releases), with the
+  compiler (IGC) each names. Mind the version: some of 2026 gave wrong results on
+  this family of cards
+  ([973](https://github.com/intel/compute-runtime/issues/973),
+  [1031](https://github.com/intel/compute-runtime/issues/1031)).
+- *The firmware*: Above 4G Decoding (Dell's servers may call it Memory Mapped I/O
+  above 4 GB) and Resizable BAR, where it has them.
+- *Not `xe`*: it refuses a small BAR in every version so far.
+- *Not `pci=realloc`*, if the kernel log's `root bus resource` lines give no
+  window above 4 GiB: there is no room to move a 4 GiB BAR to.
+
+Seen on a Dell PowerEdge R330XL (BIOS 2.20.0) with an Arc A310, runtime 25.18: QSV
+passed its tests and OpenCL found no card.
+
 **Not QSV.** That is an Intel card's fixed-function encoder and decoder, in
 [rivet-qsv](https://github.com/safewords/rivet-qsv).
 

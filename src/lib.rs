@@ -21,6 +21,9 @@
 //!
 //! Needs an `OpenCL` loader and a driver at run time (`intel-opencl-icd`,
 //! `rocm-opencl-runtime` or `mesa-opencl-icd`), nothing at build time.
+//!
+//! Intel's runtime before 25.27 hides an Arc card without Resizable BAR, and the
+//! error is then `CL_DEVICE_NOT_FOUND`. The README has how to tell and what to do.
 
 #![allow(
     clippy::wildcard_imports,
