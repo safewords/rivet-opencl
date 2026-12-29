@@ -5,7 +5,7 @@
 //! call the device makes. The kernels' parameter blocks are full of plain
 //! addresses, as CUDA has them, and there are two ways to such memory: Intel's
 //! unified shared memory extension, and the shared virtual memory of `OpenCL`
-//! 2.0, which is what AMD's drivers have ([`Memory`]). What differs is wrapped
+//! 2.0, which is what AMD's drivers have (`Memory`). What differs is wrapped
 //! here:
 //!
 //! - a call names its context, so the current one is kept for each thread;
