@@ -43,8 +43,10 @@ depends on the version and on the kernel's driver:
 From 25.44 it also avoids copying through the small window. Read from Intel's
 source ([the change](https://github.com/intel/compute-runtime/commit/60dfdda1a),
 [the one for copies](https://github.com/intel/compute-runtime/commit/856c95432),
-[`xe`](https://github.com/intel/compute-runtime/issues/997)). **rivet has not
-been run on a small BAR with a newer runtime yet.**
+[`xe`](https://github.com/intel/compute-runtime/issues/997)). Checked on
+an Arc A310 with a 256 MiB BAR, on `i915`: OpenCL finds no card with 25.18 and
+25.22, and does with 25.27 and 26.01. With 26.01 all of rivet's general-core tests
+pass there, as fast as on the same card with its whole BAR.
 
 **What to do.**
 
@@ -52,7 +54,9 @@ been run on a small BAR with a newer runtime yet.**
   package repository for Ubuntu 24.04 ended at 25.18 when this was written
   (December 2026), so it comes from
   [Intel's releases](https://github.com/intel/compute-runtime/releases), with the
-  compiler (IGC) each names. Mind the version: some of 2026 gave wrong results on
+  compiler (IGC) and `libigdgmm12` each names. Never an older `libigdgmm12` than
+  the installed one: that makes `apt` remove Intel's video driver, and QSV with
+  it. Mind the version too: some of 2026 gave wrong results on
   this family of cards
   ([973](https://github.com/intel/compute-runtime/issues/973),
   [1031](https://github.com/intel/compute-runtime/issues/1031)).
@@ -63,7 +67,8 @@ been run on a small BAR with a newer runtime yet.**
   window above 4 GiB: there is no room to move a 4 GiB BAR to.
 
 Seen on a Dell PowerEdge R330XL (BIOS 2.20.0) with an Arc A310, runtime 25.18: QSV
-passed its tests and OpenCL found no card.
+passed its tests and OpenCL found no card. When that happens rivet's error names
+the installed runtime (on Debian and Ubuntu) and the version the card needs.
 
 **Not QSV.** That is an Intel card's fixed-function encoder and decoder, in
 [rivet-qsv](https://github.com/safewords/rivet-qsv).
