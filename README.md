@@ -68,7 +68,8 @@ pass there, as fast as on the same card with its whole BAR.
 
 Seen on a Dell PowerEdge R330XL (BIOS 2.20.0) with an Arc A310, runtime 25.18: QSV
 passed its tests and OpenCL found no card. When that happens rivet's error names
-the installed runtime (on Debian and Ubuntu) and the version the card needs.
+the installed runtime (on Debian and Ubuntu), the version the card needs, and the
+kernel's driver if that is what is in the way. `rivet devices` says the same.
 
 **Not QSV.** That is an Intel card's fixed-function encoder and decoder, in
 [rivet-qsv](https://github.com/safewords/rivet-qsv).
