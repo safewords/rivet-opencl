@@ -11,13 +11,17 @@ launches) is `gpu::driver::ComputeDevice` in
 | Card | Driver | Kernels |
 |---|---|---|
 | Intel | `intel-opencl-icd` | SPIR-V |
-| AMD | Mesa's, `mesa-opencl-icd` with `RUSTICL_ENABLE=radeonsi` | SPIR-V |
+| AMD | Mesa's, `mesa-opencl-icd` 25.2 or later with `RUSTICL_ENABLE=radeonsi` | SPIR-V, in Mesa's form (the feature `amd`) |
 | AMD | ROCm's, `rocm-opencl-runtime` | machine code (the feature `amd`) |
 
 It needs a loader and one of those at run time, and nothing at build time. It is
-proven on an Intel Arc A310. **It has not run on a real AMD card yet**: the
-tests, in rivet-codec, use the stand-in in `src/standin.rs` (the feature
-`stand-in`).
+proven on an Intel Arc A310, and on an AMD RX 550 with Mesa 25.2.8. ROCm's OpenCL
+has not run on a card yet: the tests, in rivet-codec, use the stand-in in
+`src/standin.rs` (the feature `stand-in`).
+
+What is particular to Mesa is in `src/mesa.rs`. Mind the sizes of buffers there:
+with others, Mesa's cache can give two buffers one address, and that has hung a
+card and its machine.
 
 ## An Arc card that OpenCL does not find
 

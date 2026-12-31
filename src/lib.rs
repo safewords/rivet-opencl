@@ -16,8 +16,9 @@
 //!
 //! There are two drivers for AMD's cards. ROCm's takes no SPIR-V, only machine
 //! code, so it gets the object for the card's chip from the bundle that HIP
-//! loads. Mesa's (rusticl) takes the SPIR-V that Intel's does. A card that both
-//! run is used through the first that can.
+//! loads. Mesa's (rusticl) takes SPIR-V, but not what Intel's does: it has a
+//! form of its own (`kernels::mesa`). A card that both run is used through the
+//! first that can. ROCm no longer has cards as old as Polaris (RX 400 and 500).
 //!
 //! Needs an `OpenCL` loader and a driver at run time (`intel-opencl-icd`,
 //! `rocm-opencl-runtime` or `mesa-opencl-icd`), nothing at build time.
@@ -42,6 +43,8 @@ use anyhow::{Context, Result};
 use gpu::cards::{GpuDevice, GpuVendor, intel_runtime, opencl_reach};
 use gpu::driver::{Driver, Opened, api::*, env_is_on};
 
+mod mesa;
+
 /// `OpenCL`.
 pub static DRIVER: Driver = Driver {
     name: "opencl",
@@ -57,23 +60,32 @@ pub static DRIVER: Driver = Driver {
 #[doc(hidden)]
 pub const STAND_IN: &str = include_str!("standin.rs");
 
-/// SPIR-V, or for an AMD driver that takes none the bundle of machine code (in
-/// a build with AMD's cards), after its length, which neither says.
+/// The form of the kernels that the driver of the context's card takes, after its
+/// length, which none of them says.
 fn image(ctx: CUcontext, name: &'static str) -> Result<Vec<u8>> {
-    #[cfg(feature = "amd")]
-    let words = if takes_spirv(ctx) {
-        kernels::spirv(name)?
-    } else {
-        kernels::amd(name)?
-    };
-    #[cfg(not(feature = "amd"))]
-    let words = {
-        let _ = ctx;
-        kernels::spirv(name)?
+    let words = match form(ctx) {
+        Form::Spirv => kernels::spirv(name)?,
+        #[cfg(feature = "amd")]
+        Form::Mesa => kernels::mesa(name)?,
+        #[cfg(feature = "amd")]
+        Form::Native => kernels::amd(name)?,
+        #[cfg(not(feature = "amd"))]
+        other => anyhow::bail!("this build has no kernels for the card's driver ({other:?})"),
     };
     let mut image = (words.len() as u64).to_ne_bytes().to_vec();
     image.extend_from_slice(&words);
     Ok(image)
+}
+
+/// What a driver takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// SPIR-V with generic pointers.
+    Spirv,
+    /// SPIR-V for Mesa, which stops the process if it is given the other.
+    Mesa,
+    /// AMD's machine code.
+    Native,
 }
 
 /// An opaque `OpenCL` object.
@@ -156,6 +168,7 @@ macro_rules! cl {
 
 cl! {
     platforms = "clGetPlatformIDs": fn(c_uint, *mut Cl, *mut c_uint) -> c_int;
+    platform_info = "clGetPlatformInfo": fn(Cl, c_uint, usize, *mut c_void, *mut usize) -> c_int;
     devices = "clGetDeviceIDs": fn(Cl, u64, c_uint, *mut Cl, *mut c_uint) -> c_int;
     device_info = "clGetDeviceInfo": fn(Cl, c_uint, usize, *mut c_void, *mut usize) -> c_int;
     extension = "clGetExtensionFunctionAddressForPlatform": fn(Cl, *const c_char) -> *mut c_void;
@@ -203,6 +216,8 @@ struct Virtual {
     /// driver then need not stage. Else it is plain memory, which a copy may
     /// also name.
     fine: bool,
+    /// Whether it is Mesa's, for which buffers are of certain sizes ([`mesa::buffer_len`]).
+    mesa: bool,
     /// The buffers there are. Launching reads it, so that none goes while a
     /// launch names it.
     live: RwLock<Live>,
@@ -400,8 +415,14 @@ fn refusal(cl: &OpenCl, card: Card) -> Option<String> {
         ));
     }
     let coarse = svm(cl, card) & SVM_COARSE_GRAIN_BUFFER != 0;
-    (!coarse && !has_unified(cl, card))
-        .then(|| format!("{name}: its driver has no shared virtual memory"))
+    (!coarse && !has_unified(cl, card)).then(|| {
+        let more = if mesa::runs(cl, card) {
+            ", which Mesa has for AMD's cards from 25.2 on"
+        } else {
+            ""
+        };
+        format!("{name}: its driver has no shared virtual memory{more}")
+    })
 }
 
 fn svm(cl: &OpenCl, card: Card) -> u64 {
@@ -520,13 +541,19 @@ fn ordinals(gpu: &GpuDevice) -> Result<Vec<u32>> {
     )
 }
 
-/// Whether the card a context is on takes SPIR-V; if not, it is given the
-/// bundle of machine code.
-#[cfg(feature = "amd")]
-fn takes_spirv(ctx: CUcontext) -> bool {
+/// The form of the kernels for the card a context is on.
+fn form(ctx: CUcontext) -> Form {
     // SAFETY: a live context of this file's.
     let card = unsafe { (*ctx.cast::<ClContext>()).card };
-    cl().is_ok_and(|cl| !text(cl, card, DEVICE_IL_VERSION).is_empty() || vendor(cl, card) != AMD)
+    cl().map_or(Form::Spirv, |cl| {
+        if mesa::runs(cl, card) {
+            Form::Mesa
+        } else if text(cl, card, DEVICE_IL_VERSION).is_empty() && vendor(cl, card) == AMD {
+            Form::Native
+        } else {
+            Form::Spirv
+        }
+    })
 }
 
 /// The table. The library is kept by this crate.
@@ -609,6 +636,7 @@ unsafe fn memory_of(cl: &OpenCl, card: Card) -> Option<Memory> {
     (has & SVM_COARSE_GRAIN_BUFFER != 0).then(|| {
         Memory::Virtual(Virtual {
             fine: has & SVM_FINE_GRAIN_BUFFER != 0,
+            mesa: mesa::runs(cl, card),
             ..Virtual::default()
         })
     })
@@ -709,7 +737,7 @@ fn on_a_deep_stack(f: impl FnOnce() -> c_int) -> c_int {
 }
 
 /// `image` is a length, eight bytes, and then as many of SPIR-V or, for a card
-/// that takes none ([`takes_spirv`]), of the bundle of AMD's machine code. The
+/// that takes none ([`form`]), of the bundle of AMD's machine code. The
 /// options are the two of CUDA's that `Context::module` gives: a buffer for
 /// the log, and its size.
 unsafe extern "C" fn module_load(
@@ -758,6 +786,9 @@ unsafe extern "C" fn module_load(
             c""
         } else if floats & FP_CORRECTLY_ROUNDED_DIVIDE_SQRT != 0 {
             c"-cl-fp32-correctly-rounded-divide-sqrt"
+        } else if mesa::runs(cl, ctx.card) {
+            // Its form of the kernels divides to the last bit by itself.
+            c""
         } else {
             tracing::warn!(
                 "this card does not round division exactly: its packets may differ from another's"
@@ -970,6 +1001,7 @@ unsafe extern "C" fn mem_alloc(p: *mut CUdeviceptr, len: usize) -> CUresult {
             Memory::Virtual(v) => {
                 // Under the lock: a launch names every buffer there is.
                 let mut live = v.live.write().unwrap_or_else(PoisonError::into_inner);
+                let len = if v.mesa { mesa::buffer_len(len) } else { len };
                 let mem = (cl.svm_alloc)(ctx.raw, MEM_READ_WRITE, len, 0);
                 if mem.is_null() {
                     return MEM_OBJECT_ALLOCATION_FAILURE;

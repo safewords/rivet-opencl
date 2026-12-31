@@ -8,8 +8,9 @@
 //! - ROCm's takes no SPIR-V. A binary is an ELF object for the chip or for its
 //!   family. Cards are called by their chip, and give their slot by AMD's own
 //!   query. Its groups are of 256 at most.
-//! - rusticl takes SPIR-V, has no fine-grained memory, and calls a card what
-//!   the shop did.
+//! - rusticl takes SPIR-V, but none with generic pointers, constant expressions
+//!   or tables in global memory; has no fine-grained memory; and calls a card
+//!   what the shop did.
 //!
 //! Neither has Intel's shared memory. A kernel may reach the buffers it was
 //! told of and no others, a queue does nothing before it is flushed, and
@@ -172,6 +173,24 @@ pub unsafe extern "C" fn clGetPlatformIDs(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn clGetPlatformInfo(
+    platform: *const Platform,
+    what: c_uint,
+    size: usize,
+    out: *mut c_void,
+    needs: *mut usize,
+) -> c_int {
+    let name: &[u8] = match unsafe { &*platform }.0 {
+        Driver::Rocm => b"AMD Accelerated Parallel Processing\0",
+        Driver::Rusticl => b"rusticl\0",
+    };
+    match what {
+        0x0902 => unsafe { give(name, size, out, needs) },
+        _ => INVALID_VALUE,
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn clGetDeviceIDs(
     platform: *const Platform,
     kind: u64,
@@ -329,12 +348,39 @@ pub unsafe extern "C" fn clCreateProgramWithIL(
         misuse("SPIR-V for a driver that takes none, or not SPIR-V".into());
         return null_mut();
     }
+    if let Some(why) = not_for_mesa(&image) {
+        // The real one stops the process, or never comes back.
+        misuse(format!("SPIR-V that Mesa cannot read: {why}"));
+        unsafe { *rc = INVALID_VALUE };
+        return null_mut();
+    }
     make(Program {
         context: c as usize,
         image,
         native: false,
         built: AtomicBool::new(false),
     })
+}
+
+/// What Mesa's reader makes nothing of in a SPIR-V module, if anything.
+fn not_for_mesa(module: &[u8]) -> Option<&'static str> {
+    let words: Vec<u32> = module
+        .chunks_exact(4)
+        .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+        .collect();
+    let mut at = 5;
+    while let Some(&word) = words.get(at) {
+        let len = (word >> 16) as usize;
+        let of = words.get(at + 1..at + len)?;
+        match (word & 0xFFFF, of) {
+            (17, [38]) => return Some("generic pointers"),
+            (52, _) => return Some("a constant expression"),
+            // A variable of a kind, other than constant memory, with a value.
+            (59, [_, _, kind, _]) if *kind != 0 => return Some("a table in global memory"),
+            _ => at += len.max(1),
+        }
+    }
+    None
 }
 
 /// Whether an ELF object is for a chip, as ROCm decides it: AMD's machine

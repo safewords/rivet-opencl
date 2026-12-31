@@ -17,8 +17,8 @@ exclude = [".github/"]
 name = "opencl"
 
 [features]
-# AMD's cards: ROCm's OpenCL takes machine code, not SPIR-V.
-amd = ["kernels/amd"]
+# AMD's cards: ROCm's OpenCL takes machine code, and Mesa's SPIR-V of its own.
+amd = ["kernels/amd", "kernels/mesa"]
 # For tests: the source of a stand-in for the OpenCL loader and its drivers.
 stand-in = []
 
